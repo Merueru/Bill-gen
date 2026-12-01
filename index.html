@@ -81,7 +81,7 @@
             <div>
                 <h1 class="text-base sm:text-lg md:text-2xl font-bold">ระบบออกบิลห้องเช่า</h1>
                 <p class="text-indigo-100 text-xs sm:text-sm">จัดการค่าน้ำ-ค่าไฟ ประวัติการชำระ และกราฟย้อนหลัง</p>
-                <p class="text-[10px] sm:text-xs text-indigo-200 mt-1">V 0.2.4</p>
+                <p class="text-[10px] sm:text-xs text-indigo-200 mt-1">V 0.2.4.1</p>
             </div>
             <button onclick="toggleSettings()" class="bg-indigo-500 hover:bg-indigo-400 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg transition text-sm sm:text-base">
                 ⚙️ <span class="hidden sm:inline">ตั้งค่า</span>
@@ -142,7 +142,7 @@
                     </div>
 
                     <div class="relative mb-4">
-                        <input type="text" id="searchInput" placeholder="ค้นหาเลขห้องหรือชื่อผู้เช่า..." onkeyup="loadRooms()" class="w-full border p-1.5 sm:p-2 pl-8 sm:pl-10 rounded-md text-sm">
+                        <input type="text" id="searchInput" placeholder="ค้นหาเลขห้องหรือชื่อผู้เช่า..." autocomplete="off" class="w-full border p-1.5 sm:p-2 pl-8 sm:pl-10 rounded-md text-sm">
                         <svg class="w-4 h-4 sm:w-5 sm:h-5 absolute left-2.5 sm:left-3 top-1/2 -translate-y-1/2 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
                     </div>
                     <div class="flex gap-2 mb-4">
@@ -356,6 +356,24 @@
 
     <script>
         let db;
+        const roomSearchInput = document.getElementById('searchInput');
+        const roomSearchKey = 'rentalBilling.roomSearch';
+        try {
+            const savedSearch = sessionStorage.getItem(roomSearchKey);
+            if (savedSearch !== null) roomSearchInput.value = savedSearch;
+        } catch {
+            // The search still works when browser storage is unavailable.
+        }
+
+        roomSearchInput.addEventListener('input', () => {
+            try {
+                sessionStorage.setItem(roomSearchKey, roomSearchInput.value);
+            } catch {
+                // The search still works when browser storage is unavailable.
+            }
+            if (db) loadRooms();
+        });
+
         const request = indexedDB.open("RentalBillingDB", 3);
 
         request.onupgradeneeded = (e) => {
@@ -484,12 +502,12 @@
         }
 
         function loadRooms() {
-            const searchTerm = document.getElementById('searchInput').value.toLowerCase();
             const tx = db.transaction(["rooms", "history"], "readonly");
             const roomReq = tx.objectStore("rooms").getAll();
             const historyReq = tx.objectStore("history").getAll();
 
             tx.oncomplete = () => {
+                const searchTerm = roomSearchInput.value.toLowerCase();
                 const rooms = roomReq.result || [];
                 const history = historyReq.result || [];
                 const list = document.getElementById('roomList');
@@ -573,8 +591,7 @@
                 roomFeeEl.placeholder = '0';
                 document.getElementById('billNote').value = '';
                 setExtraCharges([]);
-                currentBillData = null;
-                document.getElementById('previewContainer').classList.add('hidden');
+                invalidateBillPreview();
                 getLatestRoomHistory(id, latest => {
                     const useReadonly = Boolean(latest) && !editingHistoryId;
                     document.getElementById('prevElec').readOnly = useReadonly;
@@ -610,15 +627,6 @@
                 month: 'long',
                 year: 'numeric'
             });
-        }
-
-        function calculateMeterUsage(prev, current) {
-            const maxValue = 10000;
-            if (isNaN(prev) || isNaN(current)) return 0;
-            if (current >= prev) {
-                return current - prev;
-            }
-            return (maxValue - prev) + current;
         }
 
         function getLatestRoomHistory(roomId, callback) {
@@ -838,15 +846,26 @@
             `;
         }
 
+        function invalidateBillPreview() {
+            currentBillData = null;
+            document.getElementById('previewContainer').classList.add('hidden');
+        }
+
+        ['prevElec', 'currElec', 'prevWater', 'currWater'].forEach(id => {
+            document.getElementById(id).addEventListener('input', invalidateBillPreview);
+        });
+
         function calculateBill() {
             if (!currentRoomId) return;
+            invalidateBillPreview();
 
+            const roomId = currentRoomId;
             const tx = db.transaction("rooms", "readonly");
-            const req = tx.objectStore("rooms").get(currentRoomId);
+            const req = tx.objectStore("rooms").get(roomId);
 
             req.onsuccess = () => {
                 const room = req.result;
-                if (!room) return;
+                if (!room || roomId !== currentRoomId) return;
 
                 const pElec = parseFloat(document.getElementById('prevElec').value) || 0;
                 const currElecRaw = document.getElementById('currElec').value.trim();
@@ -865,15 +884,33 @@
                     alert('กรุณาใส่เลขมิเตอร์เดือนนี้ให้ครบก่อนคำนวณ');
                     return;
                 }
-                const uElec = calculateMeterUsage(pElec, cElec);
-                const uWater = config.waterType === 'unit' ? calculateMeterUsage(pWater, cWater) : 0;
+                const meters = [{ name: 'ไฟ', previous: pElec, current: cElec }];
+                if (config.waterType === 'unit') {
+                    meters.push({ name: 'น้ำ', previous: pWater, current: cWater });
+                }
+
+                const meterErrors = [];
+                for (const { name, previous, current } of meters) {
+                    if (!Number.isFinite(previous) || previous < 0 || current < 0) {
+                        meterErrors.push(`เลขมิเตอร์${name}ต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป`);
+                    } else if (current < previous) {
+                        meterErrors.push(`เลขมิเตอร์${name}เดือนนี้ (${current}) ต่ำกว่าเดือนก่อน (${previous})`);
+                    }
+                }
+                if (meterErrors.length) {
+                    alert(`${meterErrors.join('\n')}\n\nกรุณาตรวจสอบเลขมิเตอร์ก่อนออกบิล`);
+                    return;
+                }
+
+                const uElec = cElec - pElec;
+                const uWater = config.waterType === 'unit' ? cWater - pWater : 0;
                 const costElec = uElec * config.elecRate;
                 const costWater = config.waterType === 'unit' ? uWater * config.waterRate : config.waterRate;
                 const total = costElec + costWater + roomFee + extraTotal;
                 const now = new Date();
 
                 currentBillData = {
-                    roomId: currentRoomId,
+                    roomId,
                     tenantName: room.tenantName || '',
                     pElec, cElec, pWater, cWater,
                     uElec, uWater,
@@ -894,34 +931,29 @@
         }
 
         async function exportBill() {
-            if (!currentBillData) {
+            const bill = currentBillData;
+            if (!bill || bill.roomId !== currentRoomId) {
                 alert('กรุณาคำนวณบิลก่อน');
                 return;
             }
 
-            if (currentBillData.cElec === 0) {
+            const { roomId } = bill;
+            const historyId = editingHistoryId;
+
+            if (bill.cElec === 0) {
                 const confirmZero = await showAppModal('หน่วยไฟเป็น 0 ยืนยันที่จะบันทึกหรือไม่?\n\nตกลง = บันทึก, ยกเลิก = ย้อนกลับ');
-                if (!confirmZero) return;
+                if (!confirmZero || currentBillData !== bill || currentRoomId !== roomId) return;
             }
 
             let shouldReplaceHistory = false;
-            if (editingHistoryId) {
-                const replaceOld = await showAppModal('คุณกำลังแก้ไขบิลย้อนหลัง ต้องการแทนที่บิลเดิมหรือเพิ่มบิลใหม่?\n\nตกลง = แทนที่บิลเดิม, ยกเลิก = เพิ่มบิลใหม่');
-                shouldReplaceHistory = replaceOld;
-                if (replaceOld) {
-                    await new Promise((resolve, reject) => {
-                        const tx = db.transaction('history', 'readwrite');
-                        const req = tx.objectStore('history').delete(editingHistoryId);
-                        req.onsuccess = () => resolve();
-                        req.onerror = () => reject(req.error);
-                    });
-                }
-                editingHistoryId = null;
+            if (historyId) {
+                shouldReplaceHistory = await showAppModal('คุณกำลังแก้ไขบิลย้อนหลัง ต้องการแทนที่บิลเดิมหรือเพิ่มบิลใหม่?\n\nตกลง = แทนที่บิลเดิม, ยกเลิก = เพิ่มบิลใหม่');
+                if (currentBillData !== bill || currentRoomId !== roomId) return;
             }
 
             const roomData = await new Promise((resolve, reject) => {
                 const tx = db.transaction(["rooms"], "readonly");
-                const req = tx.objectStore("rooms").get(currentRoomId);
+                const req = tx.objectStore("rooms").get(roomId);
                 req.onsuccess = () => resolve(req.result);
                 req.onerror = () => reject(req.error);
             });
@@ -933,17 +965,17 @@
                 req.onerror = () => reject(req.error);
             });
 
-            if (!roomData) return;
+            if (!roomData || currentBillData !== bill || currentRoomId !== roomId) return;
 
-            const roomHistory = historyItems.filter(item => item.roomId === currentRoomId)
+            const roomHistory = historyItems.filter(item => item.roomId === roomId)
                 .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
             const latest = roomHistory[0] || null;
             let shouldDeleteLatest = false;
 
-            if (!editingHistoryId && latest) {
+            if (latest) {
                 const latestDate = new Date(latest.createdAt);
-                const currentDate = new Date(currentBillData.createdAt);
-                const sameMeter = latest.cElec === currentBillData.cElec && latest.cWater === currentBillData.cWater;
+                const currentDate = new Date(bill.createdAt);
+                const sameMeter = latest.cElec === bill.cElec && latest.cWater === bill.cWater;
                 const withinHour = (currentDate - latestDate) <= 1000 * 60 * 60;
                 if (sameMeter && withinHour && !shouldReplaceHistory) {
                     const overwrite = await showAppModal('พบบิลล่าสุดของห้องนี้ภายใน 1 ชั่วโมง โดยเลขมิเตอร์เหมือนเดิม\n\nตกลง = บันทึกทับบิลเดิม, ยกเลิก = เพิ่มบิลใหม่');
@@ -953,39 +985,44 @@
                 }
             }
 
+            if (currentBillData !== bill || currentRoomId !== roomId) return;
+
             const tx = db.transaction(["rooms", "history"], "readwrite");
             const roomStore = tx.objectStore("rooms");
             const historyStore = tx.objectStore("history");
 
-            roomData.lastElec = currentBillData.cElec;
-            roomData.lastWater = currentBillData.cWater;
-            roomData.roomFee = currentBillData.roomFee;
+            roomData.lastElec = bill.cElec;
+            roomData.lastWater = bill.cWater;
+            roomData.roomFee = bill.roomFee;
             roomStore.put(roomData);
 
+            if (shouldReplaceHistory) {
+                historyStore.delete(historyId);
+            }
             if (shouldDeleteLatest && latest) {
                 historyStore.delete(latest.id);
             }
 
             historyStore.add({
-                roomId: currentBillData.roomId,
-                tenantName: currentBillData.tenantName,
-                pElec: currentBillData.pElec,
-                cElec: currentBillData.cElec,
-                pWater: currentBillData.pWater,
-                cWater: currentBillData.cWater,
-                uElec: currentBillData.uElec,
-                uWater: currentBillData.uWater,
-                elecRate: currentBillData.elecRate,
-                waterRate: currentBillData.waterRate,
-                waterType: currentBillData.waterType,
-                costElec: currentBillData.costElec,
-                costWater: currentBillData.costWater,
-                roomFee: currentBillData.roomFee,
-                extraCharges: currentBillData.extraCharges || [],
-                extraTotal: currentBillData.extraTotal || 0,
-                total: currentBillData.total,
-                billNote: currentBillData.billNote,
-                createdAt: currentBillData.createdAt,
+                roomId: bill.roomId,
+                tenantName: bill.tenantName,
+                pElec: bill.pElec,
+                cElec: bill.cElec,
+                pWater: bill.pWater,
+                cWater: bill.cWater,
+                uElec: bill.uElec,
+                uWater: bill.uWater,
+                elecRate: bill.elecRate,
+                waterRate: bill.waterRate,
+                waterType: bill.waterType,
+                costElec: bill.costElec,
+                costWater: bill.costWater,
+                roomFee: bill.roomFee,
+                extraCharges: bill.extraCharges || [],
+                extraTotal: bill.extraTotal || 0,
+                total: bill.total,
+                billNote: bill.billNote,
+                createdAt: bill.createdAt,
                 payment: {
                     paid: false,
                     method: '',
@@ -994,23 +1031,27 @@
             });
 
             tx.oncomplete = () => {
+                if (editingHistoryId === historyId && currentRoomId === roomId) editingHistoryId = null;
                 const captureArea = document.getElementById('billCapture');
                 html2canvas(captureArea, {
                     scale: 2,
                     useCORS: true,
                     backgroundColor: "#ffffff",
                     windowWidth: 794,
-                    windowHeight: Math.max(captureArea?.scrollHeight || 0, 900)
+                    windowHeight: Math.max(captureArea?.scrollHeight || 0, 900),
+                    onclone: clonedDocument => {
+                        clonedDocument.getElementById('billCapture').innerHTML = buildBillHTML(bill);
+                    }
                 }).then(canvas => {
                     const dateStr = new Date().toISOString().split('T')[0];
-                    const fileName = `บิล-ห้อง${currentRoomId}-${dateStr}.jpg`;
+                    const fileName = `บิล-ห้อง${roomId}-${dateStr}.jpg`;
                     const link = document.createElement('a');
                     link.download = fileName;
                     link.href = canvas.toDataURL("image/jpeg", 0.9);
                     link.click();
 
                     loadRooms();
-                    showToast(`บันทึกประวัติและดาวน์โหลดบิลห้อง ${currentRoomId} แล้ว`);
+                    showToast(`บันทึกประวัติและดาวน์โหลดบิลห้อง ${roomId} แล้ว`);
                 });
             };
         }
